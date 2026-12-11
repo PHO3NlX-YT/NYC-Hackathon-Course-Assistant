@@ -24,9 +24,11 @@ export function createClient(token, { delayMs = 350, log = () => {} } = {}) {
 
   return {
     // Every course the student is enrolled in, across terms.
-    async listCourses() {
+    // Courses with no session held yet are left out: they have nothing to pack.
+    async listCourses({ includeEmpty = false } = {}) {
       const j = await get('v1/users/courses?classType=&courseType=&termData=&isPlacement=&termCourseId=');
       const seen = new Set();
+      const now = Date.now();
       return (j.data || [])
         .filter((c) => c.coursePurpose === 'session')
         .map((c) => ({
@@ -36,8 +38,10 @@ export function createClient(token, { delayMs = 350, log = () => {} } = {}) {
           description: c.description || c.CourseMaster?.description || '',
           term: c.ProgramTerm?.renameTerm || c.ProgramTerm?.displayName || c.ProgramTerm?.term || '',
           section: c.Section?.name || '',
+          heldSessions: (c.SessionDetails || []).filter((s) => new Date(s.sessionStartTime || s.sessionDate).getTime() <= now).length,
         }))
-        .filter((c) => (seen.has(c.id) ? false : seen.add(c.id)));
+        .filter((c) => (seen.has(c.id) ? false : seen.add(c.id)))
+        .filter((c) => includeEmpty || c.heldSessions > 0);
     },
 
     // Sessions of one course, with materials and recording links.

@@ -144,101 +144,107 @@ function sessionMarkdown({ course, s, n, week, a, materials }) {
   return L.join('\n');
 }
 
-function readmeNotebookLM(course) {
-  return `# Load this course into NotebookLM
+// Prompts shown by the extension and the CLI after a pack is built.
+export const PROMPTS = {
+  masterNote:
+    "Create a master study note for this course. For each week, list the core concepts, explain each one in plain language, and include the concrete examples and cases the professor used. Add a comparison table where concepts are easy to confuse, and finish with the 10 ideas most likely to come up in the exam.",
+  podcast:
+    "Brief me before my exam. Walk through the course week by week, focus on the core frameworks and the professor's examples, quiz me on the key definitions, and keep it under 15 minutes.",
+};
 
-1. Unzip this file.
-2. Go to https://notebooklm.google.com and create a new notebook named **${course.code} · ${course.name}**.
-3. Click **Add sources → Upload** and drag in every file from the \`Week-XX\` folders
-   (the session \`.md\` files and any \`.pdf\` slides), plus \`00-Course-overview.md\`.
-   You can skip \`index.md\` and this README.
-4. Wait for the sources to finish processing.
+export const HOW_TO = [
+  'Unzip the download: you get one folder.',
+  'Open it, select all files (⌘A / Ctrl+A).',
+  'In NotebookLM: New notebook → drag the files onto "Add sources". Every file is a source.',
+  'Paste the master-note prompt in the chat, then "Save to note".',
+  'Studio → Audio Overview → Customize → paste the podcast prompt.',
+];
 
-## Make your master note
-Paste this into the NotebookLM chat, then click **Save to note**:
-
-> Create a master study note for this course. For each week, list the core concepts,
-> explain each one in plain language, and include the concrete examples and cases the
-> professor used. Add a comparison table where concepts are easy to confuse, and finish
-> with the 10 ideas most likely to come up in the exam.
-
-## Make your exam podcast
-Open **Studio → Audio Overview → Customize** and paste:
-
-> Brief me before my exam. Walk through the course week by week, focus on the core
-> frameworks and the professor's examples, quiz me on the key definitions, and keep it
-> under 15 minutes.
-
-## Other useful prompts
-- "Make 20 exam-style questions with answers, mixing definitions and application."
-- "Which concepts from different weeks connect to each other? Draw it as a mind map."
-- "Explain Session 3 to me like I missed the class."
-`;
-}
+// NotebookLM's free plan allows 50 sources per notebook; stay safely under it.
+const MAX_SOURCES = 45;
 
 /**
- * Build the course pack zip.
+ * Build the course pack zip. It unzips to ONE flat folder where every file is a
+ * NotebookLM source, so the student can select all and drag once.
  * @returns {Promise<{zip: JSZip, filename: string, stats: object}>}
  */
-export async function buildCoursePack(client, course, { JSZip, log = () => {}, download = true, fetchFile = (u) => fetch(u, { redirect: 'follow' }) } = {}) {
-  const zip = new JSZip();
-  const root = zip.folder(`Syllabuddy-${slug(course.code || course.name, 30)}`);
+// One folder name per course; two sections of the same course get the section added.
+export function folderNames(courses) {
+  const count = {};
+  courses.forEach((c) => (count[c.code] = (count[c.code] || 0) + 1));
+  return courses.map((c) => `Syllabuddy-${slug(c.code || c.name, 30)}${count[c.code] > 1 ? '-' + slug(c.section || c.id.slice(0, 8), 30) : ''}`);
+}
+
+export async function buildCoursePack(client, course, { JSZip, zip: into, folder, log = () => {}, download = true, fetchFile = (u) => fetch(u, { redirect: 'follow' }) } = {}) {
+  // Pass `zip` to add this course as one more folder in a multi-course download.
+  const zip = into || new JSZip();
+  const name = folder || `Syllabuddy-${slug(course.code || course.name, 30)}`;
+  const root = zip.folder(name);
   const { sessions } = await client.listSessions(course.id);
   log(`${course.code} · ${course.name}: ${sessions.length} sessions`);
 
   const sorted = [...sessions].sort((a, b) => new Date(a.sessionStartTime || a.sessionDate) - new Date(b.sessionStartTime || b.sessionDate));
   const first = sorted.length ? new Date(sorted[0].sessionDate) : new Date();
   const index = [];
-  const stats = { sessions: sorted.length, transcripts: 0, files: 0, links: 0, skipped: 0 };
-
-  root.file(
-    '00-Course-overview.md',
-    `# ${course.code} · ${course.name}\n\n${course.term ? `- **Term:** ${course.term}\n` : ''}${course.section ? `- **Section:** ${course.section}\n` : ''}- **Sessions:** ${sorted.length}\n\n## Course description\n\n${stripHtml(course.description)}\n\n## Sessions\n\n${sorted.map((s, i) => `${i + 1}. ${fmtDate(s.sessionDate)} — ${s.sessionName}`).join('\n')}\n`
-  );
-  index.push({ path: '00-Course-overview.md', week: '', title: 'Course overview and session list', source: '' });
+  const notes = []; // { week, file, md }
+  const binaries = []; // { file, data }
+  const stats = { sessions: sorted.length, transcripts: 0, files: 0, links: 0, skipped: 0, sources: 0 };
 
   for (let i = 0; i < sorted.length; i++) {
     const s = sorted[i];
     const n = Number(s.sessionName.match(/^Session\s*(\d+)/i)?.[1]) || i + 1; // keep the platform's own numbering
     const week = Math.floor((new Date(s.sessionDate) - first) / (7 * 864e5)) + 1;
-    const weekDir = `Week-${pad(week)}`;
-    const base = `Session-${pad(n)}_${slug(s.sessionName.replace(/^Session\s*\d+\s*[:\-–]?\s*/i, ''), 50)}`;
-    log(`  [${n}/${sorted.length}] ${s.sessionName}`);
+    // Week and session in the file name keep the files in course order in NotebookLM.
+    const base = `W${pad(week)}-S${pad(n)}_${slug(s.sessionName.replace(/^Session\s*\d+\s*[:\-–]?\s*/i, ''), 50)}`;
+    log(`  [${i + 1}/${sorted.length}] ${s.sessionName}`);
 
     const a = s.analysis?.status === 'completed' || s.analysis ? await client.sessionAnalysis(s.uuid) : null;
     if (a?.transcript?.length) stats.transcripts++;
     const materials = sessionMaterials(s);
 
-    const md = sessionMarkdown({ course, s, n, week, a, materials });
-    const mdPath = `${weekDir}/${base}.md`;
-    root.file(mdPath, md);
-    index.push({ path: mdPath, week, title: `Session ${n} notes + transcript: ${s.sessionName}`, source: `coach.tetr.com session ${s.uuid}` });
+    notes.push({ week, file: `${base}.md`, md: sessionMarkdown({ course, s, n, week, a, materials }) });
+    index.push({ week, title: `Session ${n}: notes + transcript`, file: `${base}.md`, source: `coach.tetr.com session ${s.uuid}` });
 
     for (const m of materials) {
       let r = { skipped: 'link only' };
       if (download) r = await tryDownload(m, log, fetchFile);
       if (r.data) {
-        const p = `${weekDir}/${base}__${slug(m.title, 40)}.${r.ext}`;
-        root.file(p, r.data);
+        const file = `${base}_${slug(m.title, 30)}.${r.ext}`;
+        binaries.push({ file, data: r.data });
         stats.files++;
-        index.push({ path: p, week, title: `${m.kind}: ${m.title}`, source: m.url });
+        index.push({ week, title: `${m.kind}: ${m.title}`, file, source: m.url });
         log(`      + ${m.title} (${Math.round(r.bytes / 1024)} KB)`);
       } else {
         stats.links++;
         if (!/link only/.test(r.skipped)) stats.skipped++;
-        index.push({ path: '(link only)', week, title: `${m.kind}: ${m.title} — ${r.skipped}`, source: m.url });
+        index.push({ week, title: `${m.kind}: ${m.title} (${r.skipped})`, file: 'link only', source: m.url });
       }
     }
-    if (s.sessionRecording) index.push({ path: '(link only)', week, title: `Recording: ${s.sessionName}`, source: s.sessionRecording });
+    if (s.sessionRecording) index.push({ week, title: `Recording: ${s.sessionName}`, file: 'link only', source: s.sessionRecording });
   }
 
+  // Too many sources for one notebook? Merge the session notes per week.
+  let noteFiles = notes;
+  if (notes.length + binaries.length + 1 > MAX_SOURCES) {
+    const byWeek = new Map();
+    for (const x of notes) byWeek.set(x.week, [...(byWeek.get(x.week) || []), x]);
+    noteFiles = [...byWeek].map(([week, xs]) => ({ week, file: `W${pad(week)}_All-sessions.md`, md: xs.map((x) => x.md).join('\n\n---\n\n') }));
+    for (const r of index) if (/\.md$/.test(r.file)) r.file = `W${pad(r.week)}_All-sessions.md`;
+    log(`  (merged session notes per week to stay under NotebookLM's source limit)`);
+  }
+
+  // The overview doubles as the course map, so it's a useful source too.
   root.file(
-    'index.md',
-    `# ${course.code} · ${course.name} — course map\n\nGenerated by Syllabuddy on ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC.\n\n| Week | Item | File in this pack | Source |\n|---|---|---|---|\n${index
-      .map((r) => `| ${r.week} | ${r.title.replace(/\|/g, '/')} | ${r.path} | ${r.source ? r.source.replace(/\|/g, '%7C') : ''} |`)
+    `00_${slug(course.code, 20)}_Course-overview.md`,
+    `# ${course.code} · ${course.name}\n\n${course.term ? `- **Term:** ${course.term}\n` : ''}${course.section ? `- **Section:** ${course.section}\n` : ''}- **Sessions:** ${sorted.length}\n- **Packed by Syllabuddy:** ${new Date().toISOString().slice(0, 10)}\n\n## Course description\n\n${stripHtml(course.description)}\n\n## Sessions\n\n${sorted
+      .map((s) => `- ${fmtDate(s.sessionDate)} · ${s.sessionName}`)
+      .join('\n')}\n\n## Course map (every item and where it comes from)\n\n| Week | Item | File | Source |\n|---|---|---|---|\n${index
+      .map((r) => `| ${r.week} | ${r.title.replace(/\|/g, '/')} | ${r.file} | ${r.source ? r.source.replace(/\|/g, '%7C') : ''} |`)
       .join('\n')}\n`
   );
-  root.file('README-NotebookLM.md', readmeNotebookLM(course));
+  for (const x of noteFiles) root.file(x.file, x.md);
+  for (const b of binaries) root.file(b.file, b.data);
+  stats.sources = 1 + noteFiles.length + binaries.length;
 
-  return { zip, filename: `Syllabuddy-${slug(course.code || course.name, 30)}.zip`, stats };
+  return { zip, filename: `${name}.zip`, stats };
 }
