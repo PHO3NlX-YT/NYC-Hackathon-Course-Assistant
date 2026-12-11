@@ -1,0 +1,18 @@
+{
+  "name": "syllabuddy",
+  "version": "0.1.0",
+  "description": "Turn your coach.tetr.com courses into NotebookLM-ready course packs (.zip per course).",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "pack": "node src/cli.js",
+    "list": "node src/cli.js --list",
+    "build:ext": "mkdir -p extension/lib extension/vendor && cp src/coach.js src/pack.js extension/lib/ && cp node_modules/jszip/dist/jszip.min.js extension/vendor/"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1"
+  }
+}

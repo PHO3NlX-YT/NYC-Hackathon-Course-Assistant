@@ -1,0 +1,7 @@
+node_modules/
+.env
+output/
+*.zip
+.syllabuddy-profile/
+.DS_Store
+.next/
